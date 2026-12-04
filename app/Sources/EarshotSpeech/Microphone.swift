@@ -14,8 +14,21 @@ final class MicrophoneFeed: @unchecked Sendable {
     let prerollSeconds: Double
     /// The audio that the feed keeps in memory, and the longest preroll.
     static let keepSeconds = 3.0
-    private let engine = AVAudioEngine()
-    private let lock = NSLock()
+    private var engine = AVAudioEngine()
+    /// Internal for the tests. Do not call AVAudioEngine while you hold it, if you can: an Objective-C exception
+    /// from AVAudioEngine skips the `defer` that unlocks it, and then the next turn waits for ever.
+    let lock = NSLock()
+    /// The longest wait of `begin` and `stop` for the lock. A longer wait means a stuck lock (see `lock`).
+    var lockWaitSeconds = 2.0
+    /// True after macOS changed the audio devices. The next open makes a new engine.
+    private var stale = false
+    private var configObserver: NSObjectProtocol?
+    /// The queue of the device notes. With a queue, a note never runs inside a call that holds the lock.
+    private static let notes: OperationQueue = {
+        let q = OperationQueue()
+        q.maxConcurrentOperationCount = 1
+        return q
+    }()
     private var converter: AVAudioConverter?
     private var deliver: ((AVAudioPCMBuffer) -> Void)?
     private var preroll: Preroll<AVAudioPCMBuffer>
@@ -30,6 +43,32 @@ final class MicrophoneFeed: @unchecked Sendable {
         self.format = format
         self.prerollSeconds = prerollSeconds
         preroll = Preroll(limitFrames: Int64(format.sampleRate * max(prerollSeconds, Self.keepSeconds)))
+        // A new input device (for example AirPods) changes the input format, and macOS stops the engine.
+        // The old engine keeps the old format, and its installTap raises an Objective-C exception.
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: nil, queue: Self.notes
+        ) { [weak self] note in
+            guard let self else { return }
+            self.lock.withLock {
+                guard (note.object as AnyObject?) === self.engine else { return }
+                self.stale = true
+                // The engine stopped. The next `begin` opens a new one, as after idle.
+                if self.running { self.running = false; self.closedForIdle = true }
+            }
+            NSLog("earshot mic: the audio devices changed. The next turn opens a new engine")
+        }
+    }
+
+    deinit {
+        if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
+    }
+
+    /// Takes the lock, or throws after `lockWaitSeconds`. The main thread then does not wait for ever.
+    private func lockOrThrow() throws {
+        guard lock.lock(before: Date(timeIntervalSinceNow: lockWaitSeconds)) else {
+            NSLog("earshot mic: the lock is stuck")
+            throw SpeechError("the microphone is stuck. Quit earshot and open it again")
+        }
     }
 
     /// The next `begin` gives this much audio from before it (at most `keepSeconds`). Then the usual preroll again.
@@ -67,11 +106,17 @@ final class MicrophoneFeed: @unchecked Sendable {
     /// Call with the lock held.
     private func openLocked() throws {
         if running { return }
+        if stale {
+            engine = AVAudioEngine()
+            stale = false
+        }
         let input = engine.inputNode
         let inFormat = input.outputFormat(forBus: 0)
         guard inFormat.sampleRate > 0, inFormat.channelCount > 0 else {
             throw SpeechError("no microphone input (check the Microphone permission and the input device)")
         }
+        // A tap that stays from a failed start makes installTap raise an exception. Removing no tap does nothing.
+        input.removeTap(onBus: 0)
         input.installTap(onBus: 0, bufferSize: 1024, format: inFormat) { [weak self] buffer, _ in
             self?.push(buffer)
         }
@@ -86,7 +131,8 @@ final class MicrophoneFeed: @unchecked Sendable {
 
     func stop() {
         idle.cancel()
-        lock.lock(); defer { lock.unlock() }
+        guard (try? lockOrThrow()) != nil else { return }
+        defer { lock.unlock() }
         closedForIdle = false
         guard running else { return }
         close()
@@ -124,7 +170,8 @@ final class MicrophoneFeed: @unchecked Sendable {
     @discardableResult
     func begin(_ sink: @escaping (AVAudioPCMBuffer) -> Void) throws -> Double {
         idle.cancel()
-        lock.lock(); defer { lock.unlock() }
+        try lockOrThrow()
+        defer { lock.unlock() }
         // In the same lock as `deliver`, so that a late idle timer cannot close the microphone of this turn.
         if closedForIdle {
             let t0 = SpeechClock.nowNs()

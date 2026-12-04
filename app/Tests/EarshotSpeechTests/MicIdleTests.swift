@@ -64,3 +64,16 @@ final class MicIdleTests: XCTestCase {
         wait(for: [ran], timeout: 0.3)
     }
 }
+
+/// A stuck lock makes `begin` fail, not wait for ever: the hold key then cannot freeze the app.
+final class MicLockTests: XCTestCase {
+    func testBeginThrowsWhenTheLockIsStuck() {
+        let feed = MicrophoneFeed(format: AudioUtil.parakeetFormat)
+        feed.lockWaitSeconds = 0.1
+        feed.lock.lock()
+        defer { feed.lock.unlock() }
+        XCTAssertThrowsError(try feed.begin { _ in }) { error in
+            XCTAssertEqual(error as? SpeechError, SpeechError("the microphone is stuck. Quit earshot and open it again"))
+        }
+    }
+}
