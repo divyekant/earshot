@@ -6,6 +6,10 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+### Fixed
+
+- The hold key no longer freezes earshot after a change of the audio input device. A new device makes a new audio engine. If the microphone lock is stuck, the turn shows an error in place of a freeze (R-ON-4, R-FB-1).
+
 ## [0.7.0] - 2026-11-15
 
 This release redraws earshot from one design: the window, the menu bar panel, the note on screen and the menu bar icon. The v0.6.0 look only changed the colors of the default Mac controls. Now each screen uses the same type, spacing, controls and states.
